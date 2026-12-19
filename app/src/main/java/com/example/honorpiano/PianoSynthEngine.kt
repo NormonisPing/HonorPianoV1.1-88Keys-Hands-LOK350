@@ -9,11 +9,6 @@ import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.sin
 
-/**
- * 改进版钢琴泛音合成器：
- * 1. 低音区增强基频与暖音色，高音区做高频阻尼避免刺耳/跑调感
- * 2. 独立低通滤波式泛音权重，解决此前单一包络听感发虚的问题
- */
 class PianoSynthEngine {
 
     private val sampleRate = 24000
@@ -67,13 +62,12 @@ class PianoSynthEngine {
         val freq = 440.0 * 2.0.pow((pitch - 69) / 12.0)
         val out = ShortArray(totalSamples)
 
-        // 根据音域动态调整泛音比例，避免高频尖锐、低频浑浊
         val isBass = pitch < 55
         val isTreble = pitch > 80
         val h1 = if (isBass) 0.76 else if (isTreble) 0.82 else 0.66
         val h2 = if (isBass) 0.18 else if (isTreble) 0.14 else 0.22
         val h3 = if (isBass) 0.05 else if (isTreble) 0.04 else 0.08
-        val h4 = if (isBass) 0.01 else 0.0 else 0.04
+        val h4 = if (isBass) 0.01 else if (isTreble) 0.0 else 0.04
         val decayRate = if (isBass) 2.1 else if (isTreble) 4.6 else 3.0
 
         var prev = 0.0
@@ -97,9 +91,7 @@ class PianoSynthEngine {
             out[i] = sample.toShort()
         }
 
-        if (waveCache.size < 260) {
-            waveCache[key] = out
-        }
+        if (waveCache.size < 260) waveCache[key] = out
         return out
     }
 }
