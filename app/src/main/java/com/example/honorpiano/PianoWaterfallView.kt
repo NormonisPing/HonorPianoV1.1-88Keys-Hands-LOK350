@@ -7,49 +7,76 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.os.SystemClock
 import android.util.AttributeSet
+import android.view.MotionEvent
 import android.view.View
+import kotlin.math.abs
 
 class PianoWaterfallView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
-    // 完整 88 键音域: A0 (21) ~ C8 (108)
+    enum class PlayMode {
+        WAIT_MODE,
+        FREE_PLAY
+    }
+
     private var minPitch = 21
     private var maxPitch = 108
 
     private var song: Song? = null
     private var synth: PianoSynthEngine? = null
 
-    var isPlaying: Boolean = false
+    var playMode: PlayMode = PlayMode.WAIT_MODE
+    var isPlaying: Boolean = true
         private set
     var speedMultiplier: Float = 1.0f
-    var handMode: Int = 0       // 0=双手, 1=仅右手, 2=仅左手
-    var showHandsOverlay: Boolean = true // 虚拟教学手形开关
+    var handMode: Int = 0
+    var showHandsOverlay: Boolean = true
+    var midiConnected: Boolean = false
+
+    var onHudUpdate: ((score: Int, hit: Int, combo: Int, maxCombo: Int, accuracyPct: Int, feedback: String) -> Unit)? = null
 
     private var currentBeat: Float = 0f
     private var lastFrameMs: Long = 0L
     private var nextTriggerIndex: Int = 0
     private var maxBeat: Float = 16f
 
+    private val userPressedPitches = HashSet<Int>()
+    private val hitNoteIndices = HashSet<Int>()
+    private val missedNoteIndices = HashSet<Int>()
+    private val hitFlashUntilMs = HashMap<Int, Long>()
+    private val wrongFlashUntilMs = HashMap<Int, Long>()
+    private val keyRectsCache = HashMap<Int, RectF>()
+
+    private var score = 0
+    private var hitCount = 0
+    private var missCount = 0
+    private var combo = 0
+    private var maxCombo = 0
+    private var lastFeedback = "准备就绪"
+
     private val bgPaint = Paint().apply { color = Color.parseColor("#080B12") }
     private val laneLinePaint = Paint().apply { color = Color.parseColor("#131B2A"); strokeWidth = 1.5f }
     private val beatLinePaint = Paint().apply { color = Color.parseColor("#1E293B"); strokeWidth = 2f }
     private val rightNotePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F97316") }
     private val leftNotePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#38BDF8") }
+    private val hitNotePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#22C55E") }
+    private val missedNotePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#7F1D1D") }
     private val mutedNotePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#334155") }
 
     private val noteTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 16f
+        textSize = 15f
         isFakeBoldText = true
         textAlign = Paint.Align.CENTER
     }
-
     private val whiteKeyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#F8FAFC") }
     private val blackKeyPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#0F172A") }
     private val activeRightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FB923C") }
     private val activeLeftPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#38BDF8") }
+    private val userHitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#22C55E") }
+    private val userWrongPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#EF4444") }
     private val activeBlackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#FACC15") }
 
     private val keyBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -63,6 +90,7 @@ class PianoWaterfallView @JvmOverloads constructor(
         isFakeBoldText = true
         textAlign = Paint.Align.CENTER
     }
+    private val waitLinePaint = Paint().apply { color = Color.parseColor("#FACC15"); strokeWidth = 5f }
     private val strikeLinePaint = Paint().apply { color = Color.parseColor("#22C55E"); strokeWidth = 4f }
 
     private val palmRightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.parseColor("#A6F97316") }
@@ -81,13 +109,8 @@ class PianoWaterfallView @JvmOverloads constructor(
     }
 
     fun setFull88Keys(full: Boolean) {
-        if (full) {
-            minPitch = 21
-            maxPitch = 108
-        } else {
-            minPitch = 48
-            maxPitch = 84
-        }
+        minPitch = if (full) 21 else 48
+        maxPitch = if (full) 108 else 84
         invalidate()
     }
 
@@ -101,8 +124,18 @@ class PianoWaterfallView @JvmOverloads constructor(
     fun restart() {
         currentBeat = 0f
         nextTriggerIndex = 0
+        score = 0
+        hitCount = 0
+        missCount = 0
+        combo = 0
+        maxCombo = 0
+        lastFeedback = "开始演奏！"
+        hitNoteIndices.clear()
+        missedNoteIndices.clear()
+        userPressedPitches.clear()
         lastFrameMs = SystemClock.elapsedRealtime()
         isPlaying = true
+        emitHud()
         postInvalidateOnAnimation()
     }
 
@@ -115,9 +148,123 @@ class PianoWaterfallView @JvmOverloads constructor(
         return isPlaying
     }
 
+    fun handleUserNoteInput(pitch: Int, noteOn: Boolean, velocity: Int = 96, playLocalSound: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (noteOn) {
+            userPressedPitches.add(pitch)
+            if (playLocalSound) {
+                synth?.playNote(pitch, 1.2f, (velocity / 127f).coerceIn(0.4f, 1.0f))
+            }
+            val currentSong = song ?: return
+            val match = findMatchingNote(currentSong.notes, pitch)
+            if (match != null) {
+                val (idx, timingDiffBeats) = match
+                hitNoteIndices.add(idx)
+                hitFlashUntilMs[pitch] = now + 280L
+                hitCount++
+                combo++
+                if (combo > maxCombo) maxCombo = combo
+
+                val isPerfect = timingDiffBeats <= 0.35f
+                val gained = (if (isPerfect) 100 else 60) + (combo.coerceAtMost(20) * 5)
+                score += gained
+                lastFeedback = "${if (isPerfect) "PERFECT" else "GOOD"} +$gained (${midiName(pitch)})"
+                emitHud()
+            } else {
+                wrongFlashUntilMs[pitch] = now + 260L
+                combo = 0
+                missCount++
+                lastFeedback = "错音 (${midiName(pitch)})"
+                emitHud()
+            }
+        } else {
+            userPressedPitches.remove(pitch)
+        }
+        postInvalidateOnAnimation()
+    }
+
+    private fun findMatchingNote(notes: List<NoteEvent>, pitch: Int): Pair<Int, Float>? {
+        var bestIdx = -1
+        var bestDist = Float.MAX_VALUE
+        for (i in notes.indices) {
+            if (hitNoteIndices.contains(i) || missedNoteIndices.contains(i)) continue
+            val ev = notes[i]
+            if (!isHandEnabled(ev.hand)) continue
+            if (ev.pitch == pitch) {
+                val dist = abs(ev.startBeat - currentBeat)
+                if (dist <= 1.5f && dist < bestDist) {
+                    bestDist = dist
+                    bestIdx = i
+                }
+            }
+        }
+        if (bestIdx >= 0) return bestIdx to bestDist
+
+        val firstPending = notes.indices.firstOrNull { idx ->
+            val ev = notes[idx]
+            isHandEnabled(ev.hand) &&
+                !hitNoteIndices.contains(idx) &&
+                !missedNoteIndices.contains(idx) &&
+                ev.startBeat <= currentBeat + 0.35f
+        }
+        if (firstPending != null) {
+            val targetPitch = notes[firstPending].pitch
+            if (targetPitch == pitch || (targetPitch % 12) == (pitch % 12)) {
+                return firstPending to 0.2f
+            }
+        }
+        return null
+    }
+
+    private fun midiName(pitch: Int): String {
+        val names = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+        return "${names[pitch % 12]}${(pitch / 12) - 1}"
+    }
+
+    private fun isHandEnabled(hand: Int): Boolean = when (handMode) {
+        1 -> hand == 0
+        2 -> hand == 1
+        else -> true
+    }
+
+    private fun emitHud() {
+        val total = (hitCount + missCount).coerceAtLeast(1)
+        val acc = ((hitCount * 100f) / total).toInt().coerceIn(0, 100)
+        onHudUpdate?.invoke(score, hitCount, combo, maxCombo, acc, lastFeedback)
+    }
+
     private fun isBlackKey(pitch: Int): Boolean = when (pitch % 12) {
         1, 3, 6, 8, 10 -> true
         else -> false
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val hitPitch = findPitchAtPoint(event.x, event.y)
+                if (hitPitch != null) {
+                    handleUserNoteInput(hitPitch, true, 100, playLocalSound = true)
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                for (p in userPressedPitches.toList()) {
+                    handleUserNoteInput(p, false, 0, playLocalSound = false)
+                }
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun findPitchAtPoint(x: Float, y: Float): Int? {
+        for (p in minPitch..maxPitch) {
+            if (isBlackKey(p) && keyRectsCache[p]?.contains(x, y) == true) return p
+        }
+        for (p in minPitch..maxPitch) {
+            if (!isBlackKey(p) && keyRectsCache[p]?.contains(x, y) == true) return p
+        }
+        return null
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -128,37 +275,70 @@ class PianoWaterfallView @JvmOverloads constructor(
 
         canvas.drawRect(0f, 0f, w, h, bgPaint)
         val currentSong = song ?: return
+        val notes = currentSong.notes
 
         val now = SystemClock.elapsedRealtime()
-        if (isPlaying) {
+        var waitingForPiano = false
+
+        if (isPlaying && playMode == PlayMode.WAIT_MODE && midiConnected) {
+            for (i in notes.indices) {
+                val ev = notes[i]
+                if (!isHandEnabled(ev.hand)) continue
+                if (ev.startBeat <= currentBeat && !hitNoteIndices.contains(i) && (currentBeat - ev.startBeat) < 3.0f) {
+                    waitingForPiano = true
+                    break
+                }
+            }
+        }
+
+        if (isPlaying && !waitingForPiano) {
             val dtSec = ((now - lastFrameMs).coerceIn(0L, 100L)) / 1000f
-            val beatsPerSec = (currentSong.bpm / 60f) * speedMultiplier
-            currentBeat += dtSec * beatsPerSec
-            if (currentBeat > maxBeat) isPlaying = false
+            currentBeat += dtSec * (currentSong.bpm / 60f) * speedMultiplier
+
+            if (playMode == PlayMode.FREE_PLAY || !midiConnected) {
+                for (i in notes.indices) {
+                    val ev = notes[i]
+                    if (!isHandEnabled(ev.hand)) continue
+                    if (ev.startBeat < currentBeat - 1.2f && !hitNoteIndices.contains(i) && !missedNoteIndices.contains(i)) {
+                        missedNoteIndices.add(i)
+                        if (midiConnected) {
+                            missCount++
+                            combo = 0
+                            lastFeedback = "漏键 (${midiName(ev.pitch)})"
+                            emitHud()
+                        }
+                    }
+                }
+            }
+
+            if (currentBeat > maxBeat) {
+                isPlaying = false
+                lastFeedback = "演奏完成！最终得分 $score · 最高连击 $maxCombo"
+                emitHud()
+            }
         }
         lastFrameMs = now
 
         val handAreaHeight = if (showHandsOverlay) h * 0.16f else 0f
-        val keyboardHeight = h * 0.24f
+        val keyboardHeight = h * 0.25f
         val waterfallBottom = h - keyboardHeight - handAreaHeight
         val pixelsPerBeat = waterfallBottom / 6.5f
 
         val whiteNotes = (minPitch..maxPitch).filter { !isBlackKey(it) }
         val whiteW = w / whiteNotes.size
-        val keyRects = HashMap<Int, RectF>()
+        keyRectsCache.clear()
 
         whiteNotes.forEachIndexed { idx, p ->
             val left = idx * whiteW
-            keyRects[p] = RectF(left, waterfallBottom, left + whiteW, waterfallBottom + keyboardHeight)
+            keyRectsCache[p] = RectF(left, waterfallBottom, left + whiteW, waterfallBottom + keyboardHeight)
             canvas.drawLine(left, 0f, left, waterfallBottom, laneLinePaint)
         }
         val blackW = whiteW * 0.62f
         val blackH = keyboardHeight * 0.60f
         for (p in minPitch..maxPitch) {
             if (!isBlackKey(p)) continue
-            val prev = keyRects[p - 1] ?: continue
-            val left = prev.right - blackW / 2f
-            keyRects[p] = RectF(left, waterfallBottom, left + blackW, waterfallBottom + blackH)
+            val prev = keyRectsCache[p - 1] ?: continue
+            keyRectsCache[p] = RectF(prev.right - blackW / 2f, waterfallBottom, prev.right + blackW / 2f, waterfallBottom + blackH)
         }
 
         val startBeatGrid = currentBeat.toInt()
@@ -168,20 +348,12 @@ class PianoWaterfallView @JvmOverloads constructor(
             if (y in 0f..waterfallBottom) canvas.drawLine(0f, y, w, y, beatLinePaint)
         }
 
-        val notes = currentSong.notes
         while (nextTriggerIndex < notes.size && notes[nextTriggerIndex].startBeat <= currentBeat) {
             val ev = notes[nextTriggerIndex]
             nextTriggerIndex++
-            if (isPlaying) {
-                val shouldPlay = when (handMode) {
-                    1 -> ev.hand == 0
-                    2 -> ev.hand == 1
-                    else -> true
-                }
-                if (shouldPlay) {
-                    val durSec = (ev.durationBeats * 60f) / (currentSong.bpm * speedMultiplier)
-                    synth?.playNote(ev.pitch, durSec, if (ev.hand == 0) 0.78f else 0.56f)
-                }
+            if (isPlaying && isHandEnabled(ev.hand) && !midiConnected) {
+                val durSec = (ev.durationBeats * 60f) / (currentSong.bpm * speedMultiplier)
+                synth?.playNote(ev.pitch, durSec, if (ev.hand == 0) 0.85f else 0.58f)
             }
         }
 
@@ -189,24 +361,28 @@ class PianoWaterfallView @JvmOverloads constructor(
         val activeRightCenters = ArrayList<Pair<Float, Int>>()
         val activeLeftCenters = ArrayList<Pair<Float, Int>>()
 
-        for (ev in notes) {
+        for (i in notes.indices) {
+            val ev = notes[i]
             val noteEnd = ev.startBeat + ev.durationBeats
-            if (noteEnd < currentBeat - 0.1f) continue
+            if (noteEnd < currentBeat - 0.2f) continue
             if (ev.startBeat > currentBeat + 7.2f) break
 
-            val kRect = keyRects[ev.pitch.coerceIn(minPitch, maxPitch)] ?: continue
+            val kRect = keyRectsCache[ev.pitch.coerceIn(minPitch, maxPitch)] ?: continue
             val bottomY = waterfallBottom - (ev.startBeat - currentBeat) * pixelsPerBeat
             val topY = waterfallBottom - (noteEnd - currentBeat) * pixelsPerBeat
 
-            if (ev.startBeat <= currentBeat && noteEnd >= currentBeat) {
+            val isTargetNow = ev.startBeat <= currentBeat && noteEnd >= currentBeat
+            if (isTargetNow || (waitingForPiano && ev.startBeat <= currentBeat && !hitNoteIndices.contains(i))) {
                 activeHands[ev.pitch] = ev.hand
                 if (ev.hand == 0) activeRightCenters.add(kRect.centerX() to ev.finger)
                 else activeLeftCenters.add(kRect.centerX() to ev.finger)
             }
 
-            val isMuted = (handMode == 1 && ev.hand == 1) || (handMode == 2 && ev.hand == 0)
+            val isEnabled = isHandEnabled(ev.hand)
             val paint = when {
-                isMuted -> mutedNotePaint
+                !isEnabled -> mutedNotePaint
+                hitNoteIndices.contains(i) -> hitNotePaint
+                missedNoteIndices.contains(i) -> missedNotePaint
                 ev.hand == 0 -> rightNotePaint
                 else -> leftNotePaint
             }
@@ -214,20 +390,21 @@ class PianoWaterfallView @JvmOverloads constructor(
             val drawRect = RectF(kRect.left + 1.5f, topY, kRect.right - 1.5f, bottomY.coerceAtMost(waterfallBottom))
             if (drawRect.bottom > drawRect.top) {
                 canvas.drawRoundRect(drawRect, 6f, 6f, paint)
-                if (drawRect.height() >= 22f && !isMuted && whiteW >= 18f) {
+                if (drawRect.height() >= 22f && isEnabled && whiteW >= 18f) {
                     canvas.drawText("${ev.finger}", drawRect.centerX(), drawRect.bottom - 5f, noteTextPaint)
                 }
             }
         }
 
-        canvas.drawLine(0f, waterfallBottom, w, waterfallBottom, strikeLinePaint)
+        canvas.drawLine(0f, waterfallBottom, w, waterfallBottom, if (waitingForPiano) waitLinePaint else strikeLinePaint)
 
         for (p in whiteNotes) {
-            val r = keyRects[p] ?: continue
-            val activeHand = activeHands[p]
-            val pPaint = when (activeHand) {
-                0 -> activeRightPaint
-                1 -> activeLeftPaint
+            val r = keyRectsCache[p] ?: continue
+            val pPaint = when {
+                wrongFlashUntilMs[p]?.let { it > now } == true -> userWrongPaint
+                hitFlashUntilMs[p]?.let { it > now } == true || userPressedPitches.contains(p) -> userHitPaint
+                activeHands[p] == 0 -> activeRightPaint
+                activeHands[p] == 1 -> activeLeftPaint
                 else -> whiteKeyPaint
             }
             canvas.drawRect(r, pPaint)
@@ -240,12 +417,16 @@ class PianoWaterfallView @JvmOverloads constructor(
 
         for (p in minPitch..maxPitch) {
             if (!isBlackKey(p)) continue
-            val r = keyRects[p] ?: continue
-            val pPaint = if (activeHands.containsKey(p)) activeBlackPaint else blackKeyPaint
+            val r = keyRectsCache[p] ?: continue
+            val pPaint = when {
+                wrongFlashUntilMs[p]?.let { it > now } == true -> userWrongPaint
+                hitFlashUntilMs[p]?.let { it > now } == true || userPressedPitches.contains(p) -> userHitPaint
+                activeHands.containsKey(p) -> activeBlackPaint
+                else -> blackKeyPaint
+            }
             canvas.drawRoundRect(r, 3f, 3f, pPaint)
         }
 
-        // 绘制虚拟教学手形（手掌轮廓 + 5根手指落点与指法数字）
         if (showHandsOverlay) {
             val handTop = waterfallBottom + keyboardHeight
             drawVirtualHand(canvas, activeLeftCenters, handTop, handAreaHeight, isLeft = true, fallbackX = w * 0.32f)
@@ -263,11 +444,7 @@ class PianoWaterfallView @JvmOverloads constructor(
         isLeft: Boolean,
         fallbackX: Float
     ) {
-        val anchorX = if (activeCenters.isNotEmpty()) {
-            activeCenters.map { it.first }.average().toFloat()
-        } else {
-            fallbackX
-        }
+        val anchorX = if (activeCenters.isNotEmpty()) activeCenters.map { it.first }.average().toFloat() else fallbackX
         val palmPaint = if (isLeft) palmLeftPaint else palmRightPaint
         val palmWidth = 170f
         val palmRect = RectF(
